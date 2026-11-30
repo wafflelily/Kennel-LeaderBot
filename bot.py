@@ -10,6 +10,7 @@ import logging
 import os
 import platform
 import random
+import sys
 from logging.handlers import RotatingFileHandler
 
 import aiosqlite
@@ -19,6 +20,7 @@ from discord.ext.commands import Context
 from dotenv import load_dotenv
 
 from database import DatabaseManager
+from startup import wait_for_discord
 
 load_dotenv()
 
@@ -112,12 +114,46 @@ class LoggingFormatter(logging.Formatter):
         return formatter.format(record)
 
 
+def _prepare_console() -> bool:
+    """
+    Let the console show coloured log lines; returns whether it can.
+
+    The classic Windows console (e.g. the window the startup script opens)
+    only understands colour codes once a program switches them on, and shows
+    them as junk like "←[1m" otherwise, so they're switched on here. If that
+    isn't possible, or anywhere output isn't a real terminal (a redirected
+    file or pipe), the log is written without colour codes.
+    """
+    if os.name != "nt":
+        return hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    colours = True
+    for std_handle in (-11, -12):  # stdout, stderr (where the log goes)
+        handle = kernel32.GetStdHandle(std_handle)
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            colours = False  # not a console (redirected), so no colour codes
+            continue
+        enable_vt = 0x0004  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if not kernel32.SetConsoleMode(handle, mode.value | enable_vt):
+            colours = False
+    return colours
+
+
 logger = logging.getLogger("discord_bot")
 logger.setLevel(logging.INFO)
 
-# Console handler
+# Console handler: coloured where the console supports it, plain otherwise.
 console_handler = logging.StreamHandler()
-console_handler.setFormatter(LoggingFormatter())
+console_handler.setFormatter(
+    LoggingFormatter()
+    if _prepare_console()
+    else logging.Formatter(
+        "{asctime} {levelname:<8} {name} {message}", "%Y-%m-%d %H:%M:%S", style="{"
+    )
+)
 # File handler — rotated so history survives restarts without growing unbounded.
 _logs_dir = os.path.join(os.path.realpath(os.path.dirname(__file__)), "logs")
 os.makedirs(_logs_dir, exist_ok=True)
@@ -279,6 +315,20 @@ class DiscordBot(commands.Bot):
             )
         )
 
+    async def close(self) -> None:
+        """
+        Shut down, closing the database too. Its connection runs a background
+        thread that keeps Python alive until it's closed, so without this a
+        crash (e.g. a failed connection to Discord) leaves the process hung
+        instead of exiting, and the startup script never restarts it.
+        """
+        try:
+            await super().close()
+        finally:
+            if self.database is not None:
+                connection, self.database = self.database.connection, None
+                await connection.close()
+
     async def on_message(self, message: discord.Message) -> None:
         """
         The code in this event is executed every time someone sends a message, with or without the prefix
@@ -394,5 +444,8 @@ if __name__ == "__main__":
                 "add it to your .env file (see the README)."
             )
 
+    # Right after the PC starts or wakes (e.g. while a VPN reconnects), Discord
+    # can be unreachable for a while; connecting then crashes the bot.
+    wait_for_discord(logger)
     bot = DiscordBot()
     bot.run(os.getenv("TOKEN"))
