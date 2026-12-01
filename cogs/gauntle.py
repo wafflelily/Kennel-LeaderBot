@@ -600,11 +600,12 @@ class Gauntle(LeaderboardCog, name="gauntle"):
         if not runs:
             return None
 
-        # Fastest 3 overall times (each person's best run).
-        ranking = sorted(runs.values(), key=lambda e: e["best"])[:3]
+        # Every player, ranked by their best (fastest) run; medals for the top 3.
+        ranking = sorted(runs.values(), key=lambda e: e["best"])
         medals = ["🥇", "🥈", "🥉"]
         lines = [
-            f"{medals[i]} **{entry['name']}** — {_fmt_time(entry['best'])} "
+            f"{medals[i] if i < len(medals) else f'`#{i + 1}`'} "
+            f"**{entry['name']}** — {_fmt_time(entry['best'])} "
             f"(on {entry['date']:%b %d})"
             for i, entry in enumerate(ranking)
         ]

@@ -47,6 +47,29 @@ class TestGauntleBuilder:
         assert "alice" in table.value
         assert "August 2026" in embed.footer.text
 
+    async def test_ranks_every_player_not_just_the_top_three(self, db, channel):
+        cog = Gauntle(SimpleNamespace(database=db))
+        players = [(42, "alice", 400.0), (43, "bob", 500.0), (44, "cat", 600.0),
+                   (45, "dan", 700.0), (46, "eve", 800.0)]
+        for mid, (author, name, total) in enumerate(players, start=1):
+            await db.upsert_leaderboard_result(
+                "gauntle", 100, mid, author, name, date(2026, 8, 5),
+                {"total": total, "categories": {}},
+            )
+        # A slower second run doesn't add a second line for alice.
+        await db.upsert_leaderboard_result(
+            "gauntle", 100, 99, 42, "alice", date(2026, 8, 6),
+            {"total": 900.0, "categories": {}},
+        )
+        embed = await cog.build_leaderboard(channel, (2026, 8), "August 2026")
+        assert embed.description.splitlines() == [
+            "🥇 **alice** — 6:40.00 (on Aug 05)",
+            "🥈 **bob** — 8:20.00 (on Aug 05)",
+            "🥉 **cat** — 10:00.00 (on Aug 05)",
+            "`#4` **dan** — 11:40.00 (on Aug 05)",
+            "`#5` **eve** — 13:20.00 (on Aug 05)",
+        ]
+
     async def test_results_outside_the_month_are_excluded(self, db, channel):
         cog = Gauntle(SimpleNamespace(database=db))
         await db.upsert_leaderboard_result(
