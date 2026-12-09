@@ -41,11 +41,13 @@ import asyncio
 import io
 import os
 import re
+import ssl
 from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import aiohttp
+import certifi
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -96,6 +98,12 @@ ARCHIVE_REVEAL_URL = "https://krillion.io/api/archive/{day}/reveal"
 UNLOCK_HEADER = "x-krillion-unlock"
 # How long a request to krillion.io (or the sign-in refresh) may take.
 REQUEST_TIMEOUT = 10
+# Certificates are checked against certifi's up-to-date bundle, not the
+# system store: krillion.io's Let's Encrypt chain (YE2 -> Root YE -> ISRG
+# Root X2) fails on Windows with Python's older OpenSSL, which builds the
+# chain through an expired certificate in the Windows store ("certificate has
+# expired"). Verification stays fully on.
+SSL_CONTEXT = ssl.create_default_context(cafile=certifi.where())
 # Pause between archive requests, to go easy on a one-person site.
 ARCHIVE_DELAY = 1.0
 # When the daily fetch runs (UTC; the puzzle resets at midnight US Eastern,
@@ -300,6 +308,11 @@ class Krillion(LeaderboardCog, name="krillion"):
         return True
 
     @staticmethod
+    def _session() -> aiohttp.ClientSession:
+        """An HTTP session that verifies certificates with ``SSL_CONTEXT``."""
+        return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=SSL_CONTEXT))
+
+    @staticmethod
     def _http_failure(resp) -> str:
         """Describe a non-200 response, calling out rate limiting."""
         if resp.status == 429:
@@ -434,7 +447,7 @@ class Krillion(LeaderboardCog, name="krillion"):
         the archive; failures just try again later. Once today is archived
         with its answer sheet, later runs only check for missed past days.
         """
-        async with aiohttp.ClientSession() as session:
+        async with self._session() as session:
             day = await self._archived_today()
             if day is not None:
                 await self._backfill_missing(session, day)
@@ -564,7 +577,7 @@ class Krillion(LeaderboardCog, name="krillion"):
         api_key = os.getenv("KRILLION_FIREBASE_API_KEY")
         if not refresh_token or not api_key:
             return None
-        async with aiohttp.ClientSession() as session:
+        async with self._session() as session:
             token = await self._friends_id_token(session, refresh_token, api_key)
             if token is None:
                 return None
