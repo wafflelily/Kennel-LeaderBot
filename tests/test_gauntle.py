@@ -492,7 +492,7 @@ class TestTeamScoreCatchUp:
         assert len(setup.sent) == 1
 
     async def test_restart_after_the_scheduled_post_doesnt_repost(self, setup):
-        setup.freeze(self.at(21, 23, 55))
+        setup.freeze(self.at(21, 21, 15))
         scheduled = await setup.make()
         await scheduled.daily_team_score.coro(scheduled)
         setup.freeze(self.at(22, 9))

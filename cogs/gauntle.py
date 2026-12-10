@@ -90,11 +90,14 @@ TEAM_SCORE_LOOKBACK = 50
 # as extra categories.
 CATEGORIES_PER_RUN = 11
 
-# When the daily team score goes out (UTC): the end of the UTC day, which is
-# just before midnight in winter and just after it in summer for UK players.
-# It covers runs whose header date is that day; if the bot is offline at this
-# moment, startup posts the most recent missed one.
-TEAM_SCORE_AT = time(hour=23, minute=55, tzinfo=timezone.utc)
+# When the daily team score goes out (UTC). Gauntle's new day starts at about
+# 21:00 UTC year-round (inferred from post times: runs for a date are shared
+# from ~21:15 UTC the evening before until ~21:05 UTC on the day), so this is
+# just after that day's puzzle closes, with a little time for stragglers to
+# post. It's still the same UTC date then, so it covers runs whose header date
+# is "today"; if the bot is offline at this moment, startup posts the most
+# recent missed one.
+TEAM_SCORE_AT = time(hour=21, minute=15, tzinfo=timezone.utc)
 
 
 def _fmt_time(seconds: float) -> str:
