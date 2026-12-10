@@ -79,20 +79,19 @@ BARE_RE = re.compile(r"#(\d+)\s+(\d+)")
 # A line consisting solely of a number (the day's total score).
 SCORE_LINE_RE = re.compile(r"^\s*(\d+)\s*$")
 
-# The site only serves the *current* day's data publicly — past days sit
-# behind the paid archive (`/api/archive/<day>/reveal`, which needs the $5
-# Unlimited unlock token) — so the bot archives each day as it appears
-# (daily task + startup catch-up), and uses the archive only for days it
-# missed. `/api/today` gives the day
-# number; `/api/reveal?date=<today>` gives the full answer sheet, publicly and
-# without auth, from which we keep each prompt's shrimp (score-100) and too
-# smart (score-15) answers.
+# `/api/today` gives the current day's number, date and prompt texts, publicly;
+# the bot archives them each day (daily task + startup catch-up). The day's
+# answer sheet, from which we keep each prompt's shrimp (score-100) and too
+# smart (score-15) answers, isn't public: since December 2026 the site checks
+# answers one at a time and no longer serves the current day's sheet (its old
+# `/api/reveal?date=<today>` route is gone). So sheets come from the paid
+# archive once the day is over.
 TODAY_URL = "https://krillion.io/api/today"
-REVEAL_URL = "https://krillion.io/api/reveal?date={date}"
-# The paid archive, for filling in days the daily fetch missed (e.g. the bot
-# was offline all day). Needs the Unlimited unlock token, read from the
-# KRILLION_UNLOCK_TOKEN env var and sent as a header; skipped when unset.
-# Only past days are served — today's day isn't in it yet.
+# The paid archive: past days' prompts and answer sheets, filling in every
+# finished day's sheet and any day the daily fetch missed. Needs the Unlimited
+# unlock token, read from the KRILLION_UNLOCK_TOKEN env var and sent as a
+# header; skipped when unset (then no answer sheets are stored). Only past days
+# are served — today's day isn't in it yet.
 ARCHIVE_URL = "https://krillion.io/api/archive/{day}"
 ARCHIVE_REVEAL_URL = "https://krillion.io/api/archive/{day}/reveal"
 UNLOCK_HEADER = "x-krillion-unlock"
@@ -428,24 +427,20 @@ class Krillion(LeaderboardCog, name="krillion"):
     async def _archived_today(self) -> int | None:
         """
         Today's day number if today's puzzle (the site's day, US Eastern) is
-        already archived complete with its answer sheet, else None.
+        already archived, else None. Its answer sheet can't be had until the
+        day is over, so the prompts are enough.
         """
         today = datetime.now(RESET_TZ).date().isoformat()
         stored = await self.bot.database.get_puzzle_info(self.GAME)
         return next(
-            (
-                day
-                for day, info in stored.items()
-                if info.get("date") == today and "shrimp" in info and "too_smart" in info
-            ),
-            None,
+            (day for day, info in stored.items() if info.get("date") == today), None
         )
 
     async def _archive_today(self) -> None:
         """
-        Fetch and archive today's puzzle, then fill any missed past days from
-        the archive; failures just try again later. Once today is archived
-        with its answer sheet, later runs only check for missed past days.
+        Archive today's prompts, then fill past days' answer sheets (and any
+        missed days) from the paid archive; failures just try again later.
+        Once today is archived, later runs only do the archive part.
         """
         async with self._session() as session:
             day = await self._archived_today()
@@ -453,16 +448,11 @@ class Krillion(LeaderboardCog, name="krillion"):
                 await self._backfill_missing(session, day)
                 return
             today = await self._get_json(session, TODAY_URL)
-            reveal = None
-            if isinstance(today, dict) and today.get("date"):
-                # The reveal sheet is public for the current day and carries the
-                # shrimp and too smart answers; past days need the paid archive.
-                reveal = await self._get_json(
-                    session, REVEAL_URL.format(date=today["date"])
+            # No answer sheet yet: it's filled from the archive once the day ends.
+            if await self._store_today(today, None):
+                self.bot.logger.info(
+                    f"Archived today's Krillion puzzle (#{today['dayNumber']}, prompts)"
                 )
-            if await self._store_today(today, reveal):
-                extra = "" if reveal else " (prompts only; answer sheet unavailable)"
-                self.bot.logger.info(f"Archived today's Krillion puzzle{extra}")
                 await self._backfill_missing(session, today["dayNumber"])
 
     @tasks.loop(time=FETCH_AT)

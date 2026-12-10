@@ -714,9 +714,12 @@ class TestArchiveOnlyWhenNeeded:
     async def test_fetches_when_today_isnt_archived(self, cog, db, caplog):
         with caplog.at_level(logging.INFO, logger="test"):
             await cog._archive_today()
-        assert len(self.calls) == 2
-        assert "Archived today's Krillion puzzle" in caplog.text
-        assert (await db.get_puzzle_info("krillion"))[48]["date"] == self.today
+        # Just today's prompts: the site no longer serves today's answer sheet.
+        assert self.calls == [krillion_module.TODAY_URL]
+        assert "Archived today's Krillion puzzle (#48, prompts)" in caplog.text
+        stored = (await db.get_puzzle_info("krillion"))[48]
+        assert stored["date"] == self.today and stored["prompts"] == PROMPTS
+        assert "shrimp" not in stored  # filled from the archive once the day ends
 
     async def test_skips_once_today_is_archived(self, cog, caplog):
         await cog._archive_today()
@@ -726,8 +729,7 @@ class TestArchiveOnlyWhenNeeded:
         assert self.calls == []
         assert "Archived" not in caplog.text
 
-    async def test_refetches_a_day_stored_without_its_answer_sheet(self, cog, db):
+    async def test_prompts_alone_count_as_archived(self, cog, db):
         await db.set_puzzle_info("krillion", 48, {"date": self.today, "prompts": PROMPTS})
         await cog._archive_today()
-        assert len(self.calls) == 2
-        assert "shrimp" in (await db.get_puzzle_info("krillion"))[48]
+        assert self.calls == []
