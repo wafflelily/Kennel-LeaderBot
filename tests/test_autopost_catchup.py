@@ -164,3 +164,56 @@ class TestMonthlyCatchUp:
     async def test_not_reposted_once_recorded(self, make_cog, monkeypatch, sent, db):
         await db.record_autopost("krillion", CHANNEL, "monthly", self.period(), 1)
         assert await self.board_posts(make_cog, monkeypatch, sent, at(2, 9)) == 0
+
+
+class TestRetries:
+    @pytest.fixture(autouse=True)
+    def no_wait(self, monkeypatch):
+        monkeypatch.setattr(autopost_module, "RETRY_DELAY", 0)
+
+    async def test_a_post_that_failed_is_retried(self, make_cog, monkeypatch, sent, db):
+        clock(monkeypatch, at(22, 14))
+        game = FakeGame()
+        build = game.build_daily_post
+        calls = []
+
+        async def flaky(channel, day):
+            calls.append(day)
+            if len(calls) < 3:
+                raise OSError("network down")
+            return await build(channel, day)
+
+        game.build_daily_post = flaky
+        await (await make_cog(game)).on_ready()
+        assert len(calls) == 3
+        assert sent == ["recap"]
+        assert await db.has_autopost("krillion", CHANNEL, "daily", "47")
+
+    async def test_gives_up_after_the_last_retry(self, make_cog, monkeypatch, sent):
+        clock(monkeypatch, at(22, 14))
+        game = FakeGame()
+        calls = []
+
+        async def broken(channel, day):
+            calls.append(day)
+            raise OSError("network down")
+
+        game.build_daily_post = broken
+        await (await make_cog(game)).on_ready()
+        assert len(calls) == autopost_module.RETRY_ATTEMPTS + 1
+        assert sent == []
+
+    async def test_missing_permissions_isnt_retried(self, make_cog, monkeypatch, sent):
+        import discord
+
+        clock(monkeypatch, at(22, 14))
+        game = FakeGame()
+        calls = []
+
+        async def forbidden(channel, day):
+            calls.append(day)
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "no")
+
+        game.build_daily_post = forbidden
+        await (await make_cog(game)).on_ready()
+        assert len(calls) == 1

@@ -42,6 +42,10 @@ POST_AT = dt.time(hour=_post_hour(), tzinfo=dt.timezone.utc)
 # On startup, a missed monthly board is still posted up to this day of the
 # month, and dropped after.
 MONTHLY_CATCHUP_DAYS = 3
+# A post that fails for any reason but missing permissions (e.g. the network
+# dropping out) is tried again this many times, this many seconds apart.
+RETRY_ATTEMPTS = 5
+RETRY_DELAY = 5 * 60
 
 
 class AutoPost(commands.Cog, name="autopost"):
@@ -211,11 +215,30 @@ class AutoPost(commands.Cog, name="autopost"):
     ) -> list[app_commands.Choice[str]]:
         return game_choices(self._games(), current)
 
-    async def _post_daily(self, reason: str) -> None:
+    async def _with_retries(self, post, reason: str) -> None:
+        """
+        Run ``post`` (``_post_daily`` or ``_post_monthly``), and again a few
+        minutes later while any of its posts failed. Posts that went out are
+        recorded, so a retry only sends the ones still missing.
+        """
+        for attempt in range(RETRY_ATTEMPTS + 1):
+            if attempt:
+                await asyncio.sleep(RETRY_DELAY)
+            if not await post(reason if not attempt else f"{reason}, retry {attempt}"):
+                return
+        self.bot.logger.error(
+            f"Giving up on {post.__name__.lstrip('_')} ({reason}) "
+            f"after {RETRY_ATTEMPTS} retries"
+        )
+
+    async def _post_daily(self, reason: str) -> bool:
         """
         Post each game's daily recap (e.g. Krillion friends' answers) to its
         opted-in channels, unless it already went out there.
+
+        :return: Whether any post failed and is worth retrying.
         """
+        failed = False
         for game, cog in self._games().items():
             if not hasattr(cog, "build_daily_post"):
                 continue
@@ -258,16 +281,21 @@ class AutoPost(commands.Cog, name="autopost"):
                         f"in channel {channel_id}"
                     )
                 except Exception:
+                    failed = True
                     self.bot.logger.error(
                         f"Daily post failed for {game} in channel {channel_id}",
                         exc_info=True,
                     )
+        return failed
 
-    async def _post_monthly(self, reason: str) -> None:
+    async def _post_monthly(self, reason: str) -> bool:
         """
         Post last month's final boards to opted-in channels, unless they
         already went out there.
+
+        :return: Whether any post failed and is worth retrying.
         """
+        failed = False
         # Early in a month, the default window is the month that just ended.
         after, label, month_filter = LeaderboardCog._resolve_window(None)
         period = f"{month_filter[0]:04d}-{month_filter[1]:02d}"
@@ -297,10 +325,12 @@ class AutoPost(commands.Cog, name="autopost"):
                         f"in channel {channel_id}"
                     )
                 except Exception:
+                    failed = True
                     self.bot.logger.error(
                         f"Auto-post failed for {game} in channel {channel_id}",
                         exc_info=True,
                     )
+        return failed
 
     @tasks.loop(time=POST_AT)
     async def monthly_post(self) -> None:
@@ -309,9 +339,9 @@ class AutoPost(commands.Cog, name="autopost"):
         the 1st, last month's boards.
         """
         async with self._lock:
-            await self._post_daily("scheduled")
+            await self._with_retries(self._post_daily, "scheduled")
             if dt.datetime.now(dt.timezone.utc).day == 1:
-                await self._post_monthly("scheduled")
+                await self._with_retries(self._post_monthly, "scheduled")
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
@@ -333,9 +363,9 @@ class AutoPost(commands.Cog, name="autopost"):
         )
         async with self._lock:
             if past_post_time:
-                await self._post_daily("catch-up")
+                await self._with_retries(self._post_daily, "catch-up")
             if monthly_due:
-                await self._post_monthly("catch-up")
+                await self._with_retries(self._post_monthly, "catch-up")
 
     @monthly_post.before_loop
     async def before_monthly_post(self) -> None:
