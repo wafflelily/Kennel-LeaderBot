@@ -7,7 +7,7 @@ Version: 6.5.0
 """
 
 import json
-from datetime import date
+from datetime import date, datetime
 
 import aiosqlite
 
@@ -388,6 +388,79 @@ class DatabaseManager:
         async with rows as cursor:
             result = await cursor.fetchall()
         return {int(row[0]): row[1] for row in result}
+
+    async def set_member_activity(
+        self, server_id: int, user_id: int, stats: dict, fetched_at: datetime
+    ) -> None:
+        """
+        Store (or overwrite) a member's searched message stats: ``messages``,
+        ``image_messages`` and ``last_posted`` (aware datetime or None).
+        """
+        last = stats["last_posted"]
+        await self.connection.execute(
+            "INSERT INTO member_activity (server_id, user_id, messages, "
+            "image_messages, last_posted, fetched_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(server_id, user_id) DO UPDATE SET "
+            "messages=excluded.messages, image_messages=excluded.image_messages, "
+            "last_posted=excluded.last_posted, fetched_at=excluded.fetched_at",
+            (
+                str(server_id),
+                str(user_id),
+                stats["messages"],
+                stats["image_messages"],
+                last.isoformat() if last else None,
+                fetched_at.isoformat(),
+            ),
+        )
+        await self.connection.commit()
+
+    async def get_member_activity(self, server_id: int) -> dict[int, dict]:
+        """
+        Return a server's stored member stats: user id -> {"messages",
+        "image_messages", "last_posted" (aware datetime or None), "fetched_at"}.
+        """
+        rows = await self.connection.execute(
+            "SELECT user_id, messages, image_messages, last_posted, fetched_at "
+            "FROM member_activity WHERE server_id=?",
+            (str(server_id),),
+        )
+        async with rows as cursor:
+            result = await cursor.fetchall()
+        return {
+            int(row[0]): {
+                "messages": row[1],
+                "image_messages": row[2],
+                "last_posted": datetime.fromisoformat(row[3]) if row[3] else None,
+                "fetched_at": datetime.fromisoformat(row[4]),
+            }
+            for row in result
+        }
+
+    async def delete_member_activity(self, server_id: int, user_ids) -> None:
+        """Forget members' stored stats (e.g. they left the server)."""
+        await self.connection.executemany(
+            "DELETE FROM member_activity WHERE server_id=? AND user_id=?",
+            [(str(server_id), str(uid)) for uid in user_ids],
+        )
+        await self.connection.commit()
+
+    async def set_activity_usage(self, server_id: int, when: datetime) -> None:
+        """Note that a server just used the invite map's activity numbers."""
+        await self.connection.execute(
+            "INSERT INTO activity_usage (server_id, last_used) VALUES (?, ?) "
+            "ON CONFLICT(server_id) DO UPDATE SET last_used=excluded.last_used",
+            (str(server_id), when.isoformat()),
+        )
+        await self.connection.commit()
+
+    async def get_activity_usage(self) -> dict[int, datetime]:
+        """Return when each server last used the activity numbers."""
+        rows = await self.connection.execute(
+            "SELECT server_id, last_used FROM activity_usage"
+        )
+        async with rows as cursor:
+            result = await cursor.fetchall()
+        return {int(row[0]): datetime.fromisoformat(row[1]) for row in result}
 
     async def get_leaderboard_scan(self, game: str, channel_id: int):
         """

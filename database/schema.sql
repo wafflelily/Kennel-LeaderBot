@@ -42,6 +42,29 @@ CREATE TABLE IF NOT EXISTS `invite_overrides` (
   PRIMARY KEY (`server_id`, `member_id`)
 );
 
+-- Each member's message stats for the invite map, from Discord's message
+-- search (which is slow: about one search every few seconds), so they're
+-- searched in the background and reused, refreshed once a month old.
+-- `last_posted` is an ISO datetime, or NULL if they never posted;
+-- `fetched_at` is when the stats were searched (ISO datetime, UTC).
+CREATE TABLE IF NOT EXISTS `member_activity` (
+  `server_id` TEXT NOT NULL,
+  `user_id` TEXT NOT NULL,
+  `messages` INTEGER NOT NULL,
+  `image_messages` INTEGER NOT NULL,
+  `last_posted` TEXT,
+  `fetched_at` TEXT NOT NULL,
+  PRIMARY KEY (`server_id`, `user_id`)
+);
+
+-- When each server last ran /invitemap or /invitecsv (ISO datetime, UTC).
+-- The background refresh of `member_activity` pauses for servers that
+-- haven't used them in a month.
+CREATE TABLE IF NOT EXISTS `activity_usage` (
+  `server_id` TEXT NOT NULL PRIMARY KEY,
+  `last_used` TEXT NOT NULL
+);
+
 -- Extra per-puzzle info fetched from a game's website — e.g. Krillion's daily
 -- prompts, which the site only serves on the day itself, so the bot archives
 -- them as they appear. `payload` is a game-specific JSON blob.

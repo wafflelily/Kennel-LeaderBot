@@ -28,16 +28,21 @@ data.
 """
 
 import asyncio
+import colorsys
+import csv
 import html
 import io
+import math
 import re
+import time
 from collections import defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord.ext.commands import Context
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 
@@ -90,6 +95,46 @@ NONE_TOKENS = {
 # aren't monthly, the whole channel history is relevant.
 EPOCH = datetime(2015, 1, 1, tzinfo=timezone.utc)
 
+# Activity stats (the two numbers after each name on the map) come from
+# Discord's message search: per member, one search for all their messages
+# (the total, and the newest gives their last message) and one for those with
+# an image.
+SEARCH_ROUTE = "/guilds/{guild_id}/messages/search"
+
+# A message with at least one image counts this many times towards the score.
+IMAGE_WEIGHT = 3
+
+# Days since the last message: green up to DAYS_GREEN, red from DAYS_RED.
+DAYS_GREEN, DAYS_RED = 7, 100
+
+# Search has a tight rate limit that discord.py can't see coming (in practice
+# about one search every few seconds), so searches run one at a time with a
+# gap that adapts to Discord's limit (see Introductions._search): starting at
+# SEARCH_INTERVAL seconds, within [SEARCH_INTERVAL_MIN, SEARCH_INTERVAL_MAX],
+# narrowing after SEARCH_SPEEDUP_AFTER successes in a row. SEARCH_RETRIES is
+# how often to retry a search that's rate limited or whose index is still
+# being built.
+SEARCH_INTERVAL = 3.0
+SEARCH_INTERVAL_MIN = 0.5
+SEARCH_INTERVAL_MAX = 10.0
+SEARCH_SPEEDUP_AFTER = 10
+SEARCH_RETRIES = 5
+
+# At that pace a whole server takes longer than a command can wait (its
+# follow-ups only work for 15 minutes), so results are stored in the
+# `member_activity` table and searched in the background: a command waits
+# up to ACTIVITY_WAIT seconds for people with no stats yet, then draws with
+# what's there while the search carries on. Stored stats count as current
+# for ACTIVITY_MAX_AGE: a command only searches people with no stats (e.g.
+# new members) or older ones, the latter in the background without waiting.
+# Every ACTIVITY_REFRESH_EVERY a background job also refreshes stats older
+# than ACTIVITY_MAX_AGE, but only for servers that ran /invitemap or
+# /invitecsv within ACTIVITY_IDLE; for the rest it pauses until they do.
+ACTIVITY_WAIT = 300
+ACTIVITY_MAX_AGE = timedelta(days=7)
+ACTIVITY_REFRESH_EVERY = 6  # hours
+ACTIVITY_IDLE = timedelta(days=30)
+
 # Colours for the fallback avatar circles of name-only nodes.
 FALLBACK_COLOURS = ["#7c5cbf", "#bf5c8f", "#5c8fbf", "#5cbf8f", "#bf8f5c"]
 
@@ -141,6 +186,7 @@ _HTML_TEMPLATE = """<!doctype html>
   .name { font-size:14.5px; }
   .badge { font-size:11px; color:#c7ccd1; background:#404249;
          border-radius:6px; padding:2px 7px; }
+  .stat { font-size:12px; font-weight:700; font-variant-numeric:tabular-nums; }
   .left-tag { font-size:11px; color:var(--muted); background:#404249;
          border-radius:6px; padding:2px 6px; }
   .unknowns { margin-top:36px; border-top:1px solid var(--border); padding-top:16px; }
@@ -171,6 +217,75 @@ def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip()).casefold()
 
 
+def _gradient(bad: float) -> tuple[int, int, int]:
+    """Green (0.0) through yellow to red (1.0)."""
+    bad = min(max(bad, 0.0), 1.0)
+    r, g, b = colorsys.hsv_to_rgb((1 - bad) / 3, 0.75, 0.9)
+    return round(r * 255), round(g * 255), round(b * 255)
+
+
+def _days_colour(days: int) -> tuple[int, int, int]:
+    """
+    Colour for "days since last message": green up to a week, red past 100
+    days. The gradient runs on a log scale, so the difference between 1 and
+    3 weeks reads as clearly as the one between 2 and 3 months.
+    """
+    if days <= DAYS_GREEN:
+        return _gradient(0.0)
+    return _gradient(math.log(days / DAYS_GREEN) / math.log(DAYS_RED / DAYS_GREEN))
+
+
+def _score_colour(score: int) -> tuple[int, int, int]:
+    """Colour for an activity score: 100 green, 1 red."""
+    return _gradient((100 - score) / 99)
+
+
+def _activity_scores(stats: dict[int, dict]) -> dict[int, int]:
+    """
+    Turn per-member message stats into lifetime activity scores from 1 to 100.
+
+    Each message counts once, or IMAGE_WEIGHT times if it has an image. Totals
+    are heavy-tailed (a few people post most of the messages), so the score is
+    logarithmic, relative to the most active person on the map, who gets 100:
+    with a top poster on 10,000, 100 messages scores ~50 and 1,000 scores ~75.
+    """
+    weighted = {
+        uid: s["messages"] + (IMAGE_WEIGHT - 1) * s["image_messages"]
+        for uid, s in stats.items()
+    }
+    top = max(weighted.values(), default=0)
+    if top <= 0:
+        return {uid: 1 for uid in weighted}
+    return {
+        uid: 1 + round(99 * math.log1p(w) / math.log1p(top))
+        for uid, w in weighted.items()
+    }
+
+
+def _hex(rgb: tuple[int, int, int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+ACTIVITY_LEGEND = "After each name: days since last message · activity score (1–100)"
+
+
+def _stat_parts(node: dict) -> list[tuple[str, tuple[int, int, int], str]]:
+    """
+    The activity numbers shown after a name, as ``(text, colour, tooltip)``:
+    days since their last message, then their activity score. Empty for
+    nodes without stats (name-only nodes, or their search failed).
+    """
+    if "score" not in node:
+        return []
+    days = node["days"]
+    if days is None:
+        first = ("–", (148, 155, 164), "No messages found")
+    else:
+        first = (f"{days}d", _days_colour(days), "Days since last message")
+    score = node["score"]
+    return [first, (str(score), _score_colour(score), "Activity score (1–100)")]
+
+
 class Introductions(LeaderboardCog, name="introductions"):
     GAME = "introductions"
 
@@ -178,6 +293,29 @@ class Introductions(LeaderboardCog, name="introductions"):
         super().__init__(bot)
         # Avatar bytes cached by URL so repeat /invitemap runs don't re-download.
         self._avatar_cache: dict[str, bytes | None] = {}
+        # Background activity searches per server: the running task, the
+        # members it should cover, and whether Discord said it's still
+        # indexing the server.
+        self._activity_tasks: dict[int, asyncio.Task] = {}
+        self._activity_wanted: dict[int, set[int]] = defaultdict(set)
+        self._indexing: dict[int, bool] = {}
+        # Paces message searches (see _search): the current gap between
+        # searches, when the last one went out, a pause after a 429, the run
+        # of successes since the last 429, and a count of 429s for the logs.
+        self._search_pace = asyncio.Lock()
+        self._search_interval = SEARCH_INTERVAL
+        self._last_search = 0.0
+        self._not_before = 0.0
+        self._search_streak = 0
+        self._rate_limited = 0
+
+    async def cog_load(self) -> None:
+        self.activity_refresher.start()
+
+    async def cog_unload(self) -> None:
+        self.activity_refresher.cancel()
+        for task in self._activity_tasks.values():
+            task.cancel()
 
     # ------------------------------------------------------------------ #
     # Parsing
@@ -352,6 +490,271 @@ class Introductions(LeaderboardCog, name="introductions"):
         return intros, edges, unknowns
 
     # ------------------------------------------------------------------ #
+    # Activity stats, from Discord's message search
+    # ------------------------------------------------------------------ #
+
+    async def _search_request(
+        self, session: aiohttp.ClientSession, guild_id: int, params
+    ) -> tuple[int, dict]:
+        """
+        Send one search ourselves rather than through discord.py, which
+        silently waits out 429s: the bot needs to see them to adjust its pace.
+        """
+        url = discord.http.Route.BASE + SEARCH_ROUTE.format(guild_id=guild_id)
+        headers = {
+            "Authorization": f"Bot {self.bot.http.token}",
+            "User-Agent": self.bot.http.user_agent,
+        }
+        async with session.get(
+            url, params=params, headers=headers,
+            timeout=aiohttp.ClientTimeout(total=30),
+        ) as resp:
+            return resp.status, await resp.json(content_type=None)
+
+    async def _pace(self) -> None:
+        """Wait for this search's turn (shared by concurrent commands)."""
+        async with self._search_pace:
+            ready = max(self._last_search + self._search_interval, self._not_before)
+            delay = ready - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._last_search = time.monotonic()
+
+    async def _search(
+        self, session: aiohttp.ClientSession, guild_id: int, params
+    ) -> dict:
+        """
+        Run one guild message search, adapting the pace to Discord's limit.
+
+        Search's real rate limit isn't the one in the response headers, so
+        the bot learns it instead: a 429 pauses every search for the
+        ``retry_after`` Discord gives and widens the gap between searches by
+        half; every SEARCH_SPEEDUP_AFTER successes in a row narrow it again.
+        While the server's search index is still being built, Discord answers
+        202 with a ``retry_after`` instead of results; that's retried too.
+        """
+        limited = not_ready = 0
+        while True:
+            await self._pace()
+            status, data = await self._search_request(session, guild_id, params)
+            if status == 429:
+                self._rate_limited += 1
+                limited += 1
+                self._search_streak = 0
+                self._search_interval = min(
+                    self._search_interval * 1.5, SEARCH_INTERVAL_MAX
+                )
+                retry_after = float(data.get("retry_after") or 1)
+                self._not_before = time.monotonic() + retry_after
+                if limited > SEARCH_RETRIES:
+                    raise discord.DiscordException("search kept being rate limited")
+                continue
+            if status >= 400:
+                raise discord.DiscordException(
+                    f"search failed: HTTP {status} {data.get('message', '')}"
+                )
+            if "total_results" not in data:  # 202: index not ready yet
+                not_ready += 1
+                if not_ready >= SEARCH_RETRIES:
+                    raise discord.DiscordException("search index not ready")
+                await asyncio.sleep(data.get("retry_after") or 2)
+                continue
+            self._search_streak += 1
+            if self._search_streak >= SEARCH_SPEEDUP_AFTER:
+                self._search_streak = 0
+                self._search_interval = max(
+                    self._search_interval * 0.8, SEARCH_INTERVAL_MIN
+                )
+            return data
+
+    async def _member_activity(
+        self, session: aiohttp.ClientSession, guild_id: int, user_id: int
+    ) -> dict:
+        """
+        One member's stats: ``messages``, ``image_messages`` and
+        ``last_posted`` (None if they never posted). Searches include
+        age-restricted channels but only cover what the bot can read.
+        """
+        base = [("author_id", str(user_id)), ("include_nsfw", "true"), ("limit", "1")]
+        found = await self._search(session, guild_id, base)
+        stats = {
+            "messages": found["total_results"],
+            "image_messages": 0,
+            "last_posted": None,
+            "indexing": found.get("doing_deep_historical_index", False),
+        }
+        hits = [m for group in found.get("messages", []) for m in group]
+        if hits:
+            # Newest first is the default sort.
+            stats["last_posted"] = datetime.fromisoformat(hits[0]["timestamp"])
+        if stats["messages"]:
+            images = await self._search(session, guild_id, [*base, ("has", "image")])
+            stats["image_messages"] = images["total_results"]
+        return stats
+
+    @staticmethod
+    def _activity_todo(wanted, stored: dict[int, dict], now, failed=()) -> list[int]:
+        """
+        Members that need searching: those with no stored stats first, then
+        those whose stats are older than ACTIVITY_MAX_AGE, oldest first.
+        """
+        todo = [
+            uid for uid in wanted
+            if uid not in failed
+            and (uid not in stored or now - stored[uid]["fetched_at"] > ACTIVITY_MAX_AGE)
+        ]
+        return sorted(
+            todo,
+            key=lambda uid: (uid in stored, stored[uid]["fetched_at"] if uid in stored else now),
+        )
+
+    async def _refresh_activity(self, guild_id: int) -> None:
+        """
+        Search and store stats for the server's wanted members until none are
+        missing or stale. Members can be added while it runs; anyone whose
+        search fails is skipped until the next run.
+        """
+        db = self.bot.database
+        started = time.monotonic()
+        limited_before = self._rate_limited
+        failed: set[int] = set()
+        searched = 0
+        async with aiohttp.ClientSession() as session:
+            while True:
+                stored = await db.get_member_activity(guild_id)
+                now = datetime.now(timezone.utc)
+                todo = self._activity_todo(
+                    self._activity_wanted[guild_id], stored, now, failed
+                )
+                if not todo:
+                    break
+                uid = todo[0]
+                try:
+                    member = await self._member_activity(session, guild_id, uid)
+                except (
+                    discord.DiscordException,
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                    ValueError,  # a non-JSON reply, e.g. a Cloudflare error page
+                ) as error:
+                    self.bot.logger.warning(
+                        f"Activity search for {uid} in guild {guild_id} failed: {error!r}"
+                    )
+                    failed.add(uid)
+                    continue
+                self._indexing[guild_id] = member["indexing"]
+                await db.set_member_activity(
+                    guild_id, uid, member, datetime.now(timezone.utc)
+                )
+                searched += 1
+        if searched or failed:
+            self.bot.logger.info(
+                f"Activity search in guild {guild_id}: {searched} searched, "
+                f"{len(failed)} failed, "
+                f"{self._rate_limited - limited_before} rate limited, "
+                f"{time.monotonic() - started:.0f}s; "
+                f"gap now {self._search_interval:.2f}s"
+            )
+
+    async def _refresh_stale_servers(self) -> None:
+        """
+        Start a background refresh for every server that used the activity
+        numbers within ACTIVITY_IDLE and has stored stats past ACTIVITY_MAX_AGE
+        (it refreshes the people it already has stats for). Stats of people
+        who've left the server are deleted rather than refreshed.
+        """
+        db = self.bot.database
+        now = datetime.now(timezone.utc)
+        for guild_id, last_used in (await db.get_activity_usage()).items():
+            if now - last_used > ACTIVITY_IDLE:
+                continue  # paused until the server uses the map again
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:
+                continue
+            stored = await db.get_member_activity(guild_id)
+            departed = [uid for uid in stored if guild.get_member(uid) is None]
+            if departed:
+                await db.delete_member_activity(guild_id, departed)
+                self._activity_wanted[guild_id].difference_update(departed)
+                for uid in departed:
+                    del stored[uid]
+            if self._activity_todo(stored, stored, now):
+                self._start_activity_refresh(guild_id, stored)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member) -> None:
+        """Drop a departed member's activity stats; they're no longer shown."""
+        if self.bot.database is None:
+            return
+        await self.bot.database.delete_member_activity(member.guild.id, [member.id])
+        self._activity_wanted[member.guild.id].discard(member.id)
+
+    @tasks.loop(hours=ACTIVITY_REFRESH_EVERY)
+    async def activity_refresher(self) -> None:
+        if self.bot.database is None:
+            return
+        try:
+            await self._refresh_stale_servers()
+        except Exception:
+            self.bot.logger.exception("Activity refresh check failed")
+
+    @activity_refresher.before_loop
+    async def _before_activity_refresher(self) -> None:
+        await self.bot.wait_until_ready()
+
+    def _start_activity_refresh(self, guild_id: int, user_ids) -> asyncio.Task:
+        """Queue members for the server's background search, starting it if idle."""
+        self._activity_wanted[guild_id].update(user_ids)
+        task = self._activity_tasks.get(guild_id)
+        if task is None or task.done():
+
+            async def run() -> None:
+                try:
+                    await self._refresh_activity(guild_id)
+                except Exception:
+                    self.bot.logger.exception(
+                        f"Activity search in guild {guild_id} crashed"
+                    )
+
+            task = asyncio.create_task(run())
+            self._activity_tasks[guild_id] = task
+        return task
+
+    async def _get_activity(self, guild_id: int, user_ids):
+        """
+        Stored stats for the given members, after waiting up to ACTIVITY_WAIT
+        for the background search to cover anyone with none yet. Returns
+        ``(stats, missing, searching)``: how many still have none, and whether
+        the search is still going (if not, their searches failed).
+        """
+        task = self._start_activity_refresh(guild_id, user_ids)
+        deadline = time.monotonic() + ACTIVITY_WAIT
+        while True:
+            stored = await self.bot.database.get_member_activity(guild_id)
+            missing = sum(1 for uid in user_ids if uid not in stored)
+            if not missing or task.done() or time.monotonic() >= deadline:
+                break
+            await asyncio.wait({task}, timeout=2)
+        stats = {uid: stored[uid] for uid in user_ids if uid in stored}
+        return stats, missing, not task.done()
+
+    @staticmethod
+    def _attach_activity(info: dict[str, dict], stats: dict[int, dict], now) -> None:
+        """
+        Add ``days`` (since their last message, None if they never posted) and
+        ``score`` (1-100) to the info of every member in ``stats``. Anyone
+        missing (their search failed) gets no numbers rather than a wrong 1.
+        """
+        scores = _activity_scores(stats)
+        for key, node in info.items():
+            if not key.startswith("id:") or int(key[3:]) not in stats:
+                continue
+            member = stats[int(key[3:])]
+            last = member["last_posted"]
+            node["days"] = (now - last).days if last else None
+            node["score"] = scores[int(key[3:])]
+
+    # ------------------------------------------------------------------ #
     # Tree building and rendering
     # ------------------------------------------------------------------ #
 
@@ -493,6 +896,11 @@ class Introductions(LeaderboardCog, name="introductions"):
                     f'style="background:{colour}">{initial}</div>'
                 )
             left = "" if node["present"] else '<span class="left-tag">left</span>'
+            stats_html = "".join(
+                f'<span class="stat" style="color:{_hex(colour)}" '
+                f'title="{tip}">{text}</span>'
+                for text, colour, tip in _stat_parts(node)
+            )
 
             # Biggest invite branches first, then alphabetical.
             kids = sorted(
@@ -508,7 +916,7 @@ class Introductions(LeaderboardCog, name="introductions"):
             card = (
                 f'<div class="card{"" if node["present"] else " gone"}" '
                 f'data-name="{html.escape(node["label"].casefold())}">'
-                f'{avatar}<span class="name">{label}</span>{left}{badge}</div>'
+                f'{avatar}<span class="name">{label}</span>{stats_html}{left}{badge}</div>'
             )
             if kids:
                 kids_html = "".join(node_html(c) for c in kids)
@@ -530,6 +938,8 @@ class Introductions(LeaderboardCog, name="introductions"):
             f"{shown} people &bull; {present} still here &bull; "
             f"{shown - present} shown but gone &bull; {len(roots_sorted)} roots"
         )
+        if any("score" in node for node in info.values()):
+            stats += f"<br>{ACTIVITY_LEGEND}"
 
         unknown_html = ""
         if unknowns:
@@ -671,9 +1081,12 @@ class Introductions(LeaderboardCog, name="introductions"):
         }
 
     @staticmethod
-    def _load_font(size: int):
+    def _load_font(size: int, bold: bool = False):
         """Best-available UI font: Segoe (Windows) / DejaVu (Linux) / default."""
-        for name in ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf"):
+        names = ("segoeui.ttf", "arial.ttf", "DejaVuSans.ttf")
+        if bold:
+            names = ("segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf", *names)
+        for name in names:
             try:
                 return ImageFont.truetype(name, size)
             except OSError:
@@ -695,9 +1108,17 @@ class Introductions(LeaderboardCog, name="introductions"):
         font = cls._load_font(16)
         font_small = cls._load_font(12)
         font_title = cls._load_font(22)
+        font_stat = cls._load_font(13, bold=True)
 
         header_h = 74
         measurer = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        stat_gap = 8
+
+        def stats_width(node) -> float:
+            return sum(
+                stat_gap + measurer.textlength(text, font_stat)
+                for text, _, _ in _stat_parts(node)
+            )
 
         def row_text(row):
             node = info[row["key"]]
@@ -719,6 +1140,7 @@ class Introductions(LeaderboardCog, name="introductions"):
                     + av
                     + 10
                     + measurer.textlength(row_text(row)[0], font)
+                    + stats_width(info[row["key"]])
                     + measurer.textlength(row_text(row)[1], font_small)
                     for row in rows
                 ),
@@ -730,6 +1152,10 @@ class Introductions(LeaderboardCog, name="introductions"):
         image = Image.new("RGB", (width, height), bg)
         draw = ImageDraw.Draw(image)
         draw.text((pad, pad), title, font=font_title, fill=fg)
+        if any("score" in info[row["key"]] for row in rows):
+            draw.text(
+                (pad, pad + 32), ACTIVITY_LEGEND, font=font_small, fill=muted
+            )
 
         def center_y(index: int) -> int:
             return header_h + pad + index * row_h + row_h // 2
@@ -804,9 +1230,14 @@ class Introductions(LeaderboardCog, name="introductions"):
                 (name_x, cy), name, font=font,
                 fill=fg if node["present"] else muted, anchor="lm",
             )
+            text_x = name_x + measurer.textlength(name, font)
+            for text, colour, _ in _stat_parts(node):
+                text_x += stat_gap
+                draw.text((text_x, cy), text, font=font_stat, fill=colour, anchor="lm")
+                text_x += measurer.textlength(text, font_stat)
             if extra:
                 draw.text(
-                    (name_x + measurer.textlength(name, font) + 2, cy),
+                    (text_x + 2, cy),
                     extra, font=font_small,
                     fill=accent if row.get("stub") else muted, anchor="lm",
                 )
@@ -896,21 +1327,16 @@ class Introductions(LeaderboardCog, name="introductions"):
             )
         )
 
-    @commands.hybrid_command(
-        name="invitemap",
-        description="Build the invite map from the introduction channel.",
-    )
-    @commands.is_owner()
-    @commands.guild_only()
-    async def invitemap(self, context: Context) -> None:
+    async def _build_map(self, context: Context, title: str):
         """
-        Scan the introduction channel and post the invite map as an HTML diagram.
-
-        :param context: The hybrid command context.
+        Everything /invitemap and /invitecsv share: sync the intro channel,
+        resolve the invite forest, prune it to who's drawn, and look up their
+        activity numbers. Returns None (after sending an error) if there's no
+        usable intro channel or no intros.
         """
         channel = await self._get_intro_channel(context)
         if channel is None:
-            return
+            return None
 
         await context.defer()
         try:
@@ -926,18 +1352,18 @@ class Introductions(LeaderboardCog, name="introductions"):
                     color=0xE02B2B,
                 )
             )
-            return
+            return None
 
         rows = await self._load_all(channel.id)
         if not rows:
             await context.send(
                 embed=discord.Embed(
-                    title="🗺️ Invite map",
+                    title=title,
                     description=f"No introductions found in {channel.mention}.",
                     color=0xE02B2B,
                 )
             )
-            return
+            return None
 
         intros, edges, unknowns = await self._resolve_invites(context.guild, rows)
         children, roots = self._build_forest(edges)
@@ -950,17 +1376,136 @@ class Introductions(LeaderboardCog, name="introductions"):
         for root in roots:
             self._prune(root, children, info, keep)
 
+        # Activity numbers for everyone drawn who's still in the server
+        # (people who left get none, and aren't searched).
+        shown_ids = [
+            int(k[3:])
+            for k, v in keep.items()
+            if v and k.startswith("id:") and info[k]["present"]
+        ]
+        # Keeps the weekly background refresh going for this server.
+        await self.bot.database.set_activity_usage(
+            context.guild.id, datetime.now(timezone.utc)
+        )
+        activity, missing, searching = await self._get_activity(
+            context.guild.id, shown_ids
+        )
+        self._attach_activity(info, activity, datetime.now(timezone.utc))
+
+        return SimpleNamespace(
+            intros=intros,
+            unknowns=unknowns,
+            children=children,
+            roots=roots,
+            info=info,
+            keep=keep,
+            groups=self._split_forest(children, roots, info, keep),
+            missing=missing,
+            searching=searching,
+            # Rough time left for the background search: ~2 searches each.
+            eta_minutes=math.ceil(missing * 2 * self._search_interval / 60),
+            indexing=self._indexing.get(context.guild.id, False),
+        )
+
+    @staticmethod
+    def _add_activity_notes(embed: discord.Embed, built, command: str) -> None:
+        """Warn on the summary embed when some activity numbers are missing/low."""
+        if built.missing and not built.searching:
+            embed.add_field(
+                name="⚠️ Some activity numbers are missing",
+                value=(
+                    f"Message search failed for **{built.missing}** "
+                    f"{'person' if built.missing == 1 else 'people'} (see the bot's "
+                    f"log). Run `/{command}` again to retry."
+                ),
+                inline=False,
+            )
+        elif built.missing:
+            embed.add_field(
+                name="⏳ Still searching messages",
+                value=(
+                    f"**{built.missing}** {'person has' if built.missing == 1 else 'people have'} "
+                    "no activity numbers yet. Discord only allows about one "
+                    "message search every few seconds, so I'm carrying on in "
+                    f"the background (roughly {built.eta_minutes} more "
+                    f"minute{'s' if built.eta_minutes != 1 else ''}). "
+                    f"Run `/{command}` again after that."
+                ),
+                inline=False,
+            )
+        if built.indexing:
+            embed.add_field(
+                name="⏳ Discord is still indexing this server",
+                value=(
+                    "Search doesn't cover all of the history yet, so message "
+                    "counts may be low for now."
+                ),
+                inline=False,
+            )
+
+    @staticmethod
+    def _csv_rows(children, groups, info) -> list[list]:
+        """
+        One CSV row per person drawn, in the images' order (each tree, then
+        everyone with no recorded invitees, alphabetically): name, id, who
+        invited them (name and id), days since their last message and their
+        activity score. Ids and numbers are blank where there aren't any
+        (name-only people, or no activity numbers).
+        """
+        parent = {kid: key for key, kids in children.items() for kid in kids}
+
+        def key_id(key: str | None) -> str:
+            return key[3:] if key and key.startswith("id:") else ""
+
+        def row(key: str) -> list:
+            node = info[key]
+            inviter = parent.get(key)
+            days = node.get("days")
+            return [
+                node["label"],
+                key_id(key),
+                info[inviter]["label"] if inviter else "",
+                key_id(inviter),
+                "" if days is None else days,
+                node.get("score", ""),
+            ]
+
+        trees = [g["rows"] for g in groups if len(g["rows"]) > 1]
+        singles = sorted(
+            (g["rows"][0]["key"] for g in groups if len(g["rows"]) == 1),
+            key=lambda key: info[key]["label"].casefold(),
+        )
+        keys = [r["key"] for rows in trees for r in rows if not r["stub"]]
+        return [row(key) for key in [*keys, *singles]]
+
+    @commands.hybrid_command(
+        name="invitemap",
+        description="Build the invite map from the introduction channel.",
+    )
+    @commands.is_owner()
+    @commands.guild_only()
+    async def invitemap(self, context: Context) -> None:
+        """
+        Scan the introduction channel and post the invite map as an HTML diagram.
+
+        :param context: The hybrid command context.
+        """
+        built = await self._build_map(context, "🗺️ Invite map")
+        if built is None:
+            return
+        info = built.info
+
         page = self._render_html(
-            context.guild.name, children, roots, info, keep, unknowns
+            context.guild.name, built.children, built.roots, info, built.keep,
+            built.unknowns,
         )
 
         # One PNG per group: each root is a group, and any subtree bigger than
         # SPLIT_THRESHOLD is split into its own follow-on image (shown as a
         # "+ X invited" stub in its parent's image). Childless roots are
         # combined into one "no recorded invitees" image.
-        groups = self._split_forest(children, roots, info, keep)
-        tree_groups = [g for g in groups if len(g["rows"]) > 1]
-        singles = [g["rows"][0] for g in groups if len(g["rows"]) == 1]
+        tree_groups = [g for g in built.groups if len(g["rows"]) > 1]
+        singles = [g["rows"][0] for g in built.groups if len(g["rows"]) == 1]
 
         all_keys = [row["key"] for g in tree_groups for row in g["rows"]]
         all_keys += [row["key"] for row in singles]
@@ -985,16 +1530,18 @@ class Introductions(LeaderboardCog, name="introductions"):
                 discord.File(io.BytesIO(png), filename="invitemap-unconnected.png")
             )
 
-        shown = sum(1 for v in keep.values() if v)
+        shown = sum(1 for v in built.keep.values() if v)
+        unknowns = built.unknowns
 
         summary = discord.Embed(
             title="🗺️ Invite map",
             description=(
-                f"**{len(intros)}** introductions parsed • **{shown}** people shown "
+                f"**{len(built.intros)}** introductions parsed • **{shown}** people shown "
                 f"• **{len(files)}** image{'s' if len(files) != 1 else ''}"
             ),
             color=0xBEBEFE,
         )
+        self._add_activity_notes(summary, built, "invitemap")
         if unknowns:
             listed = "\n".join(
                 f"• `{entry['raw']}` (from {', '.join(entry['members'])})"
@@ -1017,6 +1564,47 @@ class Introductions(LeaderboardCog, name="introductions"):
         )
         for start in range(0, len(files), 10):
             await context.send(files=files[start : start + 10])
+
+    @commands.hybrid_command(
+        name="invitecsv",
+        description="Export the invite map's people and numbers as a CSV file.",
+    )
+    @commands.is_owner()
+    @commands.guild_only()
+    async def invitecsv(self, context: Context) -> None:
+        """
+        Export everyone on the invite map as CSV: name, id, inviter's name and
+        id, days since their last message and activity score.
+
+        :param context: The hybrid command context.
+        """
+        built = await self._build_map(context, "📄 Invite CSV")
+        if built is None:
+            return
+        rows = self._csv_rows(built.children, built.groups, built.info)
+
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow([
+            "name", "id", "invited_by_name", "invited_by_id",
+            "days_since_last_message", "activity_score",
+        ])
+        writer.writerows(rows)
+
+        summary = discord.Embed(
+            title="📄 Invite CSV",
+            description=f"**{len(rows)}** people, the same as on `/invitemap`.",
+            color=0xBEBEFE,
+        )
+        self._add_activity_notes(summary, built, "invitecsv")
+        # utf-8-sig so Excel reads names with accents/emoji correctly.
+        await context.send(
+            embed=summary,
+            file=discord.File(
+                io.BytesIO(buffer.getvalue().encode("utf-8-sig")),
+                filename="invites.csv",
+            ),
+        )
 
     @commands.hybrid_command(
         name="whois",
